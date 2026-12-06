@@ -23,6 +23,9 @@ swiftc -O -parse-as-library \
     -o "$BIN" \
     Sources/DiskSpaceManager.swift
 
+echo "→ Copying app icon…"
+cp Resources/AppIcon.icns "$RES_DIR/AppIcon.icns"
+
 echo "→ Writing Info.plist…"
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -35,6 +38,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key>      <string>$BUNDLE_ID</string>
     <key>CFBundleVersion</key>         <string>1.0</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleIconFile</key>        <string>AppIcon</string>
     <key>CFBundlePackageType</key>     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>  <string>13.0</string>
     <key>NSHighResolutionCapable</key> <true/>
@@ -43,9 +47,21 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "→ Code-signing (ad-hoc, so macOS remembers folder permissions)…"
-codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || \
-    echo "  (ad-hoc signing skipped — app still runs)"
+# macOS ties folder-access grants (Desktop, Documents, …) to the app's code
+# signature. An ad-hoc signature is a hash of the binary, so every rebuild
+# looks like a new app and the grants are lost. Signing with a real
+# certificate keeps them across rebuilds. Override with SIGN_IDENTITY=…
+# (use SIGN_IDENTITY=- to force ad-hoc).
+SIGN_ID="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
+    | awk -F'"' '/Developer ID Application|Apple Development/ {print $2; exit}')}"
+if [ -n "$SIGN_ID" ] && [ "$SIGN_ID" != "-" ]; then
+    echo "→ Code-signing with \"$SIGN_ID\" (folder permissions survive rebuilds)…"
+    codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+else
+    echo "→ Code-signing ad-hoc (no certificate found; folder permissions reset on each rebuild)…"
+    codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || \
+        echo "  (ad-hoc signing skipped — app still runs)"
+fi
 
 echo ""
 echo "✓ Built: $APP_DIR"

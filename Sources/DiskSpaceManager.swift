@@ -5,21 +5,51 @@ import AppKit
 
 /// A node in the scanned file tree. Reference type so we can mutate sizes
 /// bottom-up during scanning and walk back up to a parent when deleting.
+/// Identity (`id`) is the object identity, which keeps nodes small — a home
+/// folder scan can hold millions of them.
 final class FileNode: Identifiable {
-    let id = UUID()
-    let url: URL
     let name: String
     let isDirectory: Bool
     var size: Int64 = 0
     var fileCount: Int = 0        // total files contained (recursive)
     var children: [FileNode] = []
     weak var parent: FileNode?
+    /// Only set on a tree's root; every other URL is derived from the parent
+    /// chain, so we don't store (or persist) millions of full paths.
+    private let rootURL: URL?
 
-    init(url: URL, name: String, isDirectory: Bool, parent: FileNode?) {
-        self.url = url
+    init(name: String, isDirectory: Bool, parent: FileNode?) {
         self.name = name
         self.isDirectory = isDirectory
         self.parent = parent
+        self.rootURL = nil
+    }
+
+    init(rootURL: URL) {
+        self.name = displayName(of: rootURL)
+        self.isDirectory = true
+        self.parent = nil
+        self.rootURL = rootURL
+    }
+
+    var url: URL {
+        if let rootURL { return rootURL }
+        guard let parent else { return URL(fileURLWithPath: name) }
+        return parent.url.appendingPathComponent(name, isDirectory: isDirectory)
+    }
+}
+
+/// One scanned tree plus the lock that guards it. The live scan mutates its
+/// tree from a background thread; saved trees are mutated only by Trash.
+final class ScanTree: @unchecked Sendable {
+    let root: FileNode
+    let lock = NSLock()
+    init(root: FileNode) { self.root = root }
+
+    /// Root size and file count, read under the lock.
+    func totals() -> (size: Int64, files: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (root.size, root.fileCount)
     }
 }
 
@@ -38,6 +68,21 @@ final class CancelToken: @unchecked Sendable {
     var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
 }
 
+/// Metadata for a saved scan. The tree itself lives in its own file.
+struct ScanRecord: Codable, Identifiable, Equatable {
+    let id: UUID
+    let rootPath: String
+    let date: Date
+    var duration: Double
+    var totalSize: Int64
+    var fileCount: Int
+    var itemCount: Int
+    var complete: Bool
+    var storageBytes: Int
+
+    var rootURL: URL { URL(fileURLWithPath: rootPath, isDirectory: true) }
+}
+
 // MARK: - Scan engine
 
 enum Scanner {
@@ -51,13 +96,14 @@ enum Scanner {
     /// while the scan is still running. `lock` guards every structural change
     /// so the main thread can safely read a snapshot at any moment.
     static func scanChildren(of node: FileNode,
+                             at url: URL,
                              lock: NSLock,
                              progress: ScanProgress,
                              onProgress: @escaping (Int) -> Void,
                              isCancelled: @escaping () -> Bool) {
         if isCancelled() { return }
         guard let contents = try? FileManager.default.contentsOfDirectory(
-            at: node.url,
+            at: url,
             includingPropertiesForKeys: keys,
             options: []   // include hidden files — caches/dot-dirs hide the bulk
         ) else { return }
@@ -80,7 +126,7 @@ enum Scanner {
         let isDir = values?.isDirectory ?? false
 
         let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-        let node = FileNode(url: url, name: name, isDirectory: isDir, parent: parent)
+        let node = FileNode(name: name, isDirectory: isDir, parent: parent)
 
         // Attach immediately so the folder shows up in the list right away.
         lock.lock(); parent.children.append(node); lock.unlock()
@@ -96,7 +142,7 @@ enum Scanner {
         }
 
         // Directory: recurse. Its size grows as descendants are counted.
-        scanChildren(of: node, lock: lock, progress: progress,
+        scanChildren(of: node, at: url, lock: lock, progress: progress,
                      onProgress: onProgress, isCancelled: isCancelled)
     }
 
@@ -116,13 +162,140 @@ enum Scanner {
     }
 }
 
+// MARK: - Persistence
+
+/// Compact binary encoding of a tree: pre-order, one record per node —
+/// flags, name, size, file count, child count — with varint integers.
+/// The result is LZFSE-compressed on disk.
+enum TreeCodec {
+    static let magic: [UInt8] = Array("DSM1".utf8)
+    struct CorruptData: Error {}
+
+    /// Caller must hold the tree's lock.
+    static func encode(_ root: FileNode) -> [UInt8] {
+        var out = magic
+        out.reserveCapacity(1 << 20)
+        func putVar(_ value: UInt64) {
+            var v = value
+            while v >= 0x80 { out.append(UInt8(v & 0x7F) | 0x80); v >>= 7 }
+            out.append(UInt8(v))
+        }
+        func write(_ n: FileNode) {
+            out.append(n.isDirectory ? 1 : 0)
+            putVar(UInt64(n.name.utf8.count))
+            out.append(contentsOf: n.name.utf8)
+            putVar(UInt64(max(0, n.size)))
+            putVar(UInt64(max(0, n.fileCount)))
+            putVar(UInt64(n.children.count))
+            for c in n.children { write(c) }
+        }
+        write(root)
+        return out
+    }
+
+    static func decode(_ bytes: [UInt8], rootURL: URL) throws -> FileNode {
+        guard bytes.count > magic.count, Array(bytes[0..<magic.count]) == magic else { throw CorruptData() }
+        return try bytes.withUnsafeBufferPointer { buf -> FileNode in
+            var i = magic.count
+            func getVar() throws -> UInt64 {
+                var result: UInt64 = 0
+                var shift: UInt64 = 0
+                while true {
+                    guard i < buf.count, shift <= 63 else { throw CorruptData() }
+                    let b = buf[i]; i += 1
+                    result |= UInt64(b & 0x7F) << shift
+                    if b < 0x80 { return result }
+                    shift += 7
+                }
+            }
+            func read(parent: FileNode?) throws -> FileNode {
+                guard i < buf.count else { throw CorruptData() }
+                let isDir = buf[i] & 1 == 1; i += 1
+                let len = Int(truncatingIfNeeded: try getVar())
+                guard len >= 0, i + len <= buf.count else { throw CorruptData() }
+                let name = String(decoding: UnsafeBufferPointer(rebasing: buf[i..<(i + len)]), as: UTF8.self)
+                i += len
+                let node = parent == nil
+                    ? FileNode(rootURL: rootURL)
+                    : FileNode(name: name, isDirectory: isDir, parent: parent)
+                node.size = Int64(truncatingIfNeeded: try getVar())
+                node.fileCount = Int(truncatingIfNeeded: try getVar())
+                let count = Int(truncatingIfNeeded: try getVar())
+                guard count >= 0, count <= buf.count - i else { throw CorruptData() }
+                node.children.reserveCapacity(count)
+                for _ in 0..<count { node.children.append(try read(parent: node)) }
+                return node
+            }
+            return try read(parent: nil)
+        }
+    }
+}
+
+/// Saved scans live in ~/Library/Application Support/Disk Space Manager/Scans:
+/// `index.json` (metadata, newest first) plus one `<id>.dsmscan` per tree.
+enum ScanStore {
+    static let directory: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Disk Space Manager/Scans", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base
+    }()
+    /// Serializes file writes so two saves of the same tree never interleave.
+    private static let writeQueue = DispatchQueue(label: "ScanStore.write")
+
+    static var indexURL: URL { directory.appendingPathComponent("index.json") }
+    static func fileURL(_ id: UUID) -> URL { directory.appendingPathComponent("\(id.uuidString).dsmscan") }
+
+    static func loadIndex() -> [ScanRecord] {
+        guard let data = try? Data(contentsOf: indexURL) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let records = (try? decoder.decode([ScanRecord].self, from: data)) ?? []
+        return records.filter { FileManager.default.fileExists(atPath: fileURL($0.id).path) }
+    }
+
+    static func saveIndex(_ records: [ScanRecord]) {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted]
+        guard let data = try? encoder.encode(records) else { return }
+        writeQueue.async { try? data.write(to: indexURL, options: .atomic) }
+    }
+
+    /// Encode and write a tree. Returns the bytes used on disk.
+    static func writeTree(_ tree: ScanTree, id: UUID) throws -> Int {
+        tree.lock.lock()
+        let raw = TreeCodec.encode(tree.root)
+        tree.lock.unlock()
+        let data = try (Data(raw) as NSData).compressed(using: .lzfse) as Data
+        try writeQueue.sync { try data.write(to: fileURL(id), options: .atomic) }
+        return data.count
+    }
+
+    static func readTree(id: UUID, rootURL: URL) throws -> FileNode {
+        let compressed = try Data(contentsOf: fileURL(id))
+        let raw = try (compressed as NSData).decompressed(using: .lzfse) as Data
+        return try TreeCodec.decode([UInt8](raw), rootURL: rootURL)
+    }
+
+    static func delete(_ id: UUID) {
+        writeQueue.async { try? FileManager.default.removeItem(at: fileURL(id)) }
+    }
+}
+
 // MARK: - View model
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var root: FileNode?
+    /// Saved scans, newest first.
+    @Published var history: [ScanRecord] = []
+    /// The scan being shown: a saved record's id, or the live scan's id.
+    @Published private(set) var viewedID: UUID?
+    @Published private(set) var tree: ScanTree?
     @Published var current: FileNode?
     @Published var isScanning = false
+    @Published var isLoading = false
+    @Published var errorMessage: String?
     @Published var scannedCount = 0
     @Published var scanRootURL: URL
     @Published var selection: Set<FileNode.ID> = []
@@ -132,15 +305,40 @@ final class AppModel: ObservableObject {
     @Published var totalBytes: Int64 = 0
     @Published var volumeName: String = "Disk"
 
+    /// The running scan, kept separately so you can browse an older scan
+    /// while a new one fills in.
+    private(set) var liveID: UUID?
+    private var liveTree: ScanTree?
     private var cancelToken = CancelToken()
-    /// Guards every read/write of the shared tree across the scan thread and
-    /// the main thread.
-    let treeLock = NSLock()
     private var refreshTask: Task<Void, Never>?
     private var diskMonitor: Task<Void, Never>?
+    private var loadGeneration = 0
+    private var didLaunch = false
+
+    /// Oldest scans beyond this are deleted automatically — a disk space tool
+    /// shouldn't quietly eat disk space.
+    static let maxHistory = 10
 
     init() {
         scanRootURL = FileManager.default.homeDirectoryForCurrentUser
+    }
+
+    var root: FileNode? { tree?.root }
+    var viewedRecord: ScanRecord? { history.first { $0.id == viewedID } }
+    var isViewingLive: Bool { isScanning && viewedID != nil && viewedID == liveID }
+    var historyStorageBytes: Int64 { Int64(history.reduce(0) { $0 + $1.storageBytes }) }
+
+    /// Open the most recent saved scan instantly; scan only if there is none.
+    func launch() {
+        guard !didLaunch else { return }
+        didLaunch = true
+        startDiskMonitor()
+        history = ScanStore.loadIndex()
+        if let latest = history.first {
+            open(latest.id)
+        } else {
+            startScan()
+        }
     }
 
     /// Poll the volume's free space continuously so the gauge reflects changes
@@ -171,13 +369,15 @@ final class AppModel: ObservableObject {
     /// A stable, sorted snapshot of a node's children, copied under the lock so
     /// the main thread never iterates the array while the scanner mutates it.
     func displayRows(of node: FileNode) -> [FileNode] {
-        treeLock.lock()
+        guard let tree else { return [] }
+        tree.lock.lock()
         let copy = node.children
-        treeLock.unlock()
+        tree.lock.unlock()
         return copy.sorted { $0.size > $1.size }
     }
 
     func chooseFolder() {
+        guard !isScanning else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -186,26 +386,97 @@ final class AppModel: ObservableObject {
         panel.prompt = "Scan"
         if panel.runModal() == .OK, let url = panel.url {
             scanRootURL = url
+            refreshDiskSpace()
             startScan()
         }
     }
+
+    // MARK: Viewing scans
+
+    /// Show a saved scan (loaded from disk in the background) or the live one.
+    func open(_ id: UUID?) {
+        guard let id, id != viewedID || tree == nil else { return }
+        selection = []
+        errorMessage = nil
+        loadGeneration += 1
+
+        if id == liveID, let live = liveTree {
+            viewedID = id
+            isLoading = false
+            tree = live
+            current = live.root
+            scanRootURL = live.root.url
+            refreshDiskSpace()
+            return
+        }
+
+        guard let record = history.first(where: { $0.id == id }) else { return }
+        viewedID = id
+        tree = nil
+        current = nil
+        isLoading = true
+        scanRootURL = record.rootURL
+        refreshDiskSpace()
+
+        let generation = loadGeneration
+        let rootURL = record.rootURL
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let loaded = try? ScanStore.readTree(id: id, rootURL: rootURL)
+            let loadedTree = loaded.map { ScanTree(root: $0) }
+            await MainActor.run { [weak self] in
+                guard let self, self.loadGeneration == generation else { return }
+                self.isLoading = false
+                if let loadedTree {
+                    self.tree = loadedTree
+                    self.current = loadedTree.root
+                } else {
+                    self.errorMessage = "Could not open the saved scan."
+                }
+            }
+        }
+    }
+
+    func deleteScan(_ id: UUID) {
+        history.removeAll { $0.id == id }
+        ScanStore.delete(id)
+        ScanStore.saveIndex(history)
+        guard viewedID == id else { return }
+        if isScanning, let liveID {
+            open(liveID)
+        } else if let next = history.first {
+            open(next.id)
+        } else {
+            viewedID = nil
+            tree = nil
+            current = nil
+        }
+    }
+
+    // MARK: Scanning
 
     func startScan() {
         guard !isScanning else { return }
         let token = CancelToken()
         cancelToken = token
-        isScanning = true
-        scannedCount = 0
-        selection = []
+        let id = UUID()
+        let url = scanRootURL
+        let started = Date()
 
         // Create the root node up front and show it immediately, so the list
         // is live from the first frame and fills in as the scan proceeds.
-        let url = scanRootURL
-        let rootName = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-        let rootNode = FileNode(url: url, name: rootName, isDirectory: true, parent: nil)
-        root = rootNode
+        let rootNode = FileNode(rootURL: url)
+        let live = ScanTree(root: rootNode)
+        liveTree = live
+        liveID = id
+        isScanning = true
+        scannedCount = 0
+        selection = []
+        errorMessage = nil
+        loadGeneration += 1      // drop any saved scan still loading
+        isLoading = false
+        viewedID = id
+        tree = live
         current = rootNode
-        let lock = treeLock
 
         // Refresh the view ~5×/sec while scanning so bars grow and reorder live.
         refreshTask?.cancel()
@@ -221,24 +492,58 @@ final class AppModel: ObservableObject {
             let progress = ScanProgress()
             Scanner.scanChildren(
                 of: rootNode,
-                lock: lock,
+                at: url,
+                lock: live.lock,
                 progress: progress,
                 onProgress: { count in
                     Task { @MainActor in self?.scannedCount = count }
                 },
                 isCancelled: { token.isCancelled }
             )
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.scannedCount = progress.items
-                self.isScanning = false
+
+            // Persist the result (a stopped scan is kept too, marked as such).
+            var record: ScanRecord?
+            if progress.items > 0, let bytes = try? ScanStore.writeTree(live, id: id) {
+                let (total, files) = live.totals()
+                record = ScanRecord(id: id, rootPath: url.path, date: started,
+                                    duration: Date().timeIntervalSince(started),
+                                    totalSize: total, fileCount: files,
+                                    itemCount: progress.items,
+                                    complete: !token.isCancelled,
+                                    storageBytes: bytes)
             }
+            let items = progress.items
+            let saved = record
+            await MainActor.run { [weak self] in
+                self?.finishScan(record: saved, items: items)
+            }
+        }
+    }
+
+    private func finishScan(record: ScanRecord?, items: Int) {
+        scannedCount = items
+        if let record {
+            history.insert(record, at: 0)
+            pruneHistory()
+            ScanStore.saveIndex(history)
+        }
+        liveID = nil
+        liveTree = nil   // still referenced by `tree` if it's being viewed
+        isScanning = false
+    }
+
+    private func pruneHistory() {
+        while history.count > Self.maxHistory {
+            let old = history.removeLast()
+            ScanStore.delete(old.id)
         }
     }
 
     func cancelScan() {
         cancelToken.cancel()
     }
+
+    // MARK: Navigation
 
     func navigate(into node: FileNode) {
         guard node.isDirectory else { return }
@@ -269,9 +574,13 @@ final class AppModel: ObservableObject {
         return chain.reversed()
     }
 
+    // MARK: Trash
+
     /// Move the selected nodes (or the given node) to the Trash, then update
     /// the in-memory tree sizes so the UI reflects the change without rescan.
+    /// A saved scan is re-saved so the deletion sticks in history too.
     func trash(nodes: [FileNode]) {
+        guard let tree else { return }
         let fm = FileManager.default
         var trashed: [FileNode] = []
         for node in nodes {
@@ -284,10 +593,10 @@ final class AppModel: ObservableObject {
         }
         guard !trashed.isEmpty else { return }
 
-        treeLock.lock()
+        tree.lock.lock()
         for node in trashed {
             guard let parent = node.parent else { continue }
-            parent.children.removeAll { $0.id == node.id }
+            parent.children.removeAll { $0 === node }
             // Propagate the freed size/count up the chain.
             var p: FileNode? = parent
             while let cur = p {
@@ -296,10 +605,38 @@ final class AppModel: ObservableObject {
                 p = cur.parent
             }
         }
-        treeLock.unlock()
+        let newTotal = tree.root.size
+        let newFiles = tree.root.fileCount
+        tree.lock.unlock()
         selection = []
         refreshDiskSpace()
         objectWillChange.send()
+
+        // The live scan is saved when it finishes; a saved one is updated now.
+        if let id = viewedID, id != liveID, let idx = history.firstIndex(where: { $0.id == id }) {
+            history[idx].totalSize = newTotal
+            history[idx].fileCount = newFiles
+            Task.detached(priority: .utility) { [weak self] in
+                let bytes = try? ScanStore.writeTree(tree, id: id)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if let bytes, let i = self.history.firstIndex(where: { $0.id == id }) {
+                        self.history[i].storageBytes = bytes
+                    }
+                    ScanStore.saveIndex(self.history)
+                }
+            }
+        }
+    }
+
+    // MARK: Labels
+
+    func title(for record: ScanRecord) -> String {
+        var parts = [displayName(of: record.rootURL),
+                     record.date.formatted(date: .abbreviated, time: .shortened),
+                     format(record.totalSize)]
+        if !record.complete { parts.append("stopped") }
+        return parts.joined(separator: "  ·  ")
     }
 }
 
@@ -314,14 +651,17 @@ struct DiskSpaceManagerApp: App {
             ContentView()
                 .environmentObject(model)
                 .frame(minWidth: 720, minHeight: 480)
-                .onAppear {
-                    model.startDiskMonitor()
-                    if model.root == nil { model.startScan() }
-                }
+                .onAppear { model.launch() }
         }
         .windowStyle(.titleBar)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .appSettings) {
+                Button("Full Disk Access Settings…") {
+                    NSWorkspace.shared.open(URL(string:
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
+                }
+            }
         }
     }
 }
@@ -339,9 +679,13 @@ struct ContentView: View {
             Divider()
             if let current = model.current {
                 FileListView(node: current)
+            } else if model.isLoading {
+                Spacer()
+                ProgressView("Opening saved scan…")
+                Spacer()
             } else {
                 Spacer()
-                Text(model.isScanning ? "Scanning…" : "No folder scanned")
+                Text(model.errorMessage ?? "No folder scanned")
                     .foregroundColor(.secondary)
                 Spacer()
             }
@@ -419,6 +763,7 @@ struct ToolbarView: View {
             } label: {
                 Label("Choose Folder", systemImage: "folder")
             }
+            .disabled(model.isScanning)
 
             if model.isScanning {
                 Button(role: .destructive) {
@@ -436,9 +781,22 @@ struct ToolbarView: View {
                     Label("Rescan", systemImage: "arrow.clockwise")
                 }
                 .keyboardShortcut("r")
+                .help("Scan \(model.scanRootURL.path) again")
             }
 
+            HistoryMenu()
+
             Spacer()
+
+            Button {
+                if let url = model.current?.url { NSWorkspace.shared.open(url) }
+            } label: {
+                Label("Open in Finder", systemImage: "arrow.up.forward.app")
+            }
+            .disabled(model.current == nil)
+            .keyboardShortcut("f", modifiers: [.command, .shift])
+            .help("Open the folder you're viewing in Finder (⇧⌘F)")
+
 
             let selected = selectedNodes()
             Button(role: .destructive) {
@@ -514,7 +872,7 @@ struct FileListView: View {
         if children.isEmpty {
             VStack {
                 Spacer()
-                Text(model.isScanning ? "Scanning…" : "Empty folder")
+                Text(model.isViewingLive ? "Scanning…" : "Empty folder")
                     .foregroundColor(.secondary)
                 Spacer()
             }
@@ -525,9 +883,11 @@ struct FileListView: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(children.enumerated()), id: \.element.id) { idx, child in
-                        FileRow(node: child, maxSize: maxSize) {
+                        FileRow(node: child, maxSize: maxSize, onReveal: {
+                            NSWorkspace.shared.activateFileViewerSelecting([child.url])
+                        }, onTrash: {
                             trashSingle(child)
-                        }
+                        })
                             .padding(.horizontal, 12)
                             .padding(.vertical, 3)
                             .background(rowBackground(idx: idx, selected: model.selection.contains(child.id)))
@@ -549,6 +909,9 @@ struct FileListView: View {
                                 }
                                 Button("Reveal in Finder") {
                                     NSWorkspace.shared.activateFileViewerSelecting([child.url])
+                                }
+                                if child.isDirectory {
+                                    Button("Open in Finder") { NSWorkspace.shared.open(child.url) }
                                 }
                                 Divider()
                                 Button("Move to Trash", role: .destructive) {
@@ -588,6 +951,7 @@ struct FileListView: View {
 struct FileRow: View {
     let node: FileNode
     let maxSize: Int64
+    let onReveal: () -> Void
     let onTrash: () -> Void
 
     var body: some View {
@@ -624,6 +988,13 @@ struct FileRow: View {
                     .foregroundColor(.secondary)
             }
             .frame(width: 110, alignment: .trailing)
+
+            Button(action: onReveal) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Show in Finder")
 
             Button(action: onTrash) {
                 Image(systemName: "trash")
@@ -669,19 +1040,35 @@ struct StatusBarView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        HStack {
-            if model.isScanning {
+        HStack(spacing: 6) {
+            if model.isViewingLive {
                 Text("Scanning… \(model.scannedCount) items")
+            } else if model.isLoading {
+                Text("Opening saved scan…")
             } else if let root = model.root {
                 Text("Total: \(format(root.size))  •  \(root.fileCount) files")
-                if let current = model.current, current.id != root.id {
+                if let current = model.current, current !== root {
                     Text("•  This folder: \(format(current.size))")
                         .foregroundColor(.secondary)
                 }
+                if let record = model.viewedRecord {
+                    Text("•  Scanned \(record.date.formatted(.relative(presentation: .named)))\(record.complete ? "" : " (stopped)")")
+                        .foregroundColor(.secondary)
+                        .help(record.date.formatted(date: .complete, time: .standard))
+                }
+            } else if let error = model.errorMessage {
+                Text(error).foregroundColor(.red)
             } else {
                 Text("Ready")
             }
             Spacer()
+            if model.isScanning && !model.isViewingLive {
+                ProgressView().scaleEffect(0.4).frame(width: 12, height: 12)
+                Text("New scan running… \(model.scannedCount) items")
+                    .foregroundColor(.secondary)
+                Button("Show") { model.open(model.liveID) }
+                    .buttonStyle(.link)
+            }
             if !model.selection.isEmpty {
                 Text("\(model.selection.count) selected")
                     .foregroundColor(.secondary)
@@ -693,8 +1080,51 @@ struct StatusBarView: View {
     }
 }
 
+/// Pick which scan to browse: any saved one, or the scan in progress.
+struct HistoryMenu: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Menu {
+            Picker("Scans", selection: Binding(
+                get: { model.viewedID },
+                set: { model.open($0) }
+            )) {
+                if model.isScanning, let live = model.liveID {
+                    Text("● Scan in progress (\(model.scannedCount) items)")
+                        .tag(Optional(live))
+                }
+                ForEach(model.history) { record in
+                    Text(model.title(for: record)).tag(Optional(record.id))
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+
+            if !model.history.isEmpty {
+                Divider()
+                Menu("Delete Scan") {
+                    ForEach(model.history) { record in
+                        Button(model.title(for: record)) { model.deleteScan(record.id) }
+                    }
+                }
+                Text("Keeps the last \(AppModel.maxHistory) scans · \(format(model.historyStorageBytes)) used")
+            }
+        } label: {
+            Label("History", systemImage: "clock.arrow.circlepath")
+        }
+        .fixedSize()
+        .disabled(model.history.isEmpty && !model.isScanning)
+        .help("Browse earlier scans")
+    }
+}
+
 // MARK: - Helpers
 
 func format(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+}
+
+func displayName(of url: URL) -> String {
+    url.lastPathComponent.isEmpty || url.path == "/" ? url.path : url.lastPathComponent
 }

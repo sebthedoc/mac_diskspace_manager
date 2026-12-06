@@ -29,15 +29,22 @@ On an Intel Mac, build from source instead (see below).
 - **Live scanning** — the list appears the instant scanning starts; folders pop
   in and their size bars grow and reorder in real time as the scan proceeds.
   You don't wait for it to finish to start looking around.
-- **Scan any folder** — defaults to your home directory on launch.
+- **Scan any folder** — defaults to your home directory on first launch.
+- **Scan history** — every scan is saved, so the app opens instantly on the
+  last result instead of rescanning. Pick any earlier scan from **History**
+  and browse it — even while a new scan is running. The last 10 scans are kept
+  (compressed, in `~/Library/Application Support/Disk Space Manager/Scans`);
+  delete individual ones from the same menu.
 - **Browse by size** — every folder shows its children largest-first, with a
   colored bar (red = biggest hitters) and a recursive item count.
 - **Drill down** — double-click a folder to go in; breadcrumb + ↑ button to go back.
 - **Delete safely** — select items and *Move to Trash* (⌘⌫), or right-click a
   single item. Nothing is permanently deleted; everything goes to the Trash.
 - **Instant updates** — trashing an item updates the sizes up the tree without
-  a rescan. Hit **Rescan** (⌘R) anytime to re-read from disk.
-- **Reveal in Finder** from the right-click menu.
+  a rescan (and in the saved scan too). Hit **Rescan** (⌘R) anytime to re-read
+  from disk.
+- **Open in Finder** — the toolbar button (⇧⌘F) opens the folder you're
+  viewing; the 🔍 on each row reveals that item; more in the right-click menu.
 - Includes hidden files and dot-directories (where caches usually hide).
 
 ## Build & run
@@ -60,7 +67,14 @@ cp -r "build/Disk Space Manager.app" /Applications/
 
 - On first scan macOS may prompt for access to **Desktop / Documents /
   Downloads** — that's the standard privacy (TCC) prompt; click *Allow* to let
-  the scan see those folders. The app is ad-hoc code-signed so the grant sticks.
+  the scan see those folders. To skip these prompts and also see protected
+  folders (Mail, Safari, …), grant **Full Disk Access** — the app menu has a
+  shortcut to that settings page.
+- macOS remembers those grants per code signature. `build.sh` signs with your
+  Apple Development / Developer ID certificate if you have one, so grants
+  survive rebuilds. Without a certificate it signs ad-hoc, and every rebuild
+  counts as a new app that has to be allowed again. Set `SIGN_IDENTITY` to pick
+  a specific certificate (`SIGN_IDENTITY=-` forces ad-hoc).
 - The app is unsigned by a developer certificate (it's free). If Gatekeeper
   complains, right-click the app → **Open**, or run
   `xattr -dr com.apple.quarantine "build/Disk Space Manager.app"`.
@@ -75,8 +89,8 @@ double-counted and there are no scan loops.
 
 - The full file tree is held in memory, so scanning a very large home directory
   (millions of files) uses substantial RAM. Scan a subfolder if that's a concern.
-- Sizes are a snapshot from the last scan; use **Rescan** after big changes
-  made outside the app.
+- Sizes are a snapshot from the scan you're viewing (its age is shown in the
+  status bar); use **Rescan** after big changes made outside the app.
 
 ## Project layout
 
