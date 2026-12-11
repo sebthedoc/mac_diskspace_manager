@@ -53,10 +53,18 @@ final class ScanTree: @unchecked Sendable {
     }
 }
 
-/// Counter used to report scan progress. Touched only by the single
-/// scanning thread, so no locking is needed.
-final class ScanProgress {
+/// Counter used to report scan progress. `items` is touched only by the
+/// scanning thread; `currentFolder` is also read by the UI/control side.
+final class ScanProgress: @unchecked Sendable {
     var items: Int = 0
+    private let lock = NSLock()
+    private var folder = ""
+    /// The folder being listed right now — if the scan stalls, this is
+    /// usually one waiting for a macOS privacy prompt.
+    var currentFolder: String {
+        get { lock.lock(); defer { lock.unlock() }; return folder }
+        set { lock.lock(); folder = newValue; lock.unlock() }
+    }
 }
 
 /// Thread-safe cancellation flag. The UI sets it from the main thread;
@@ -102,6 +110,7 @@ enum Scanner {
                              onProgress: @escaping (Int) -> Void,
                              isCancelled: @escaping () -> Bool) {
         if isCancelled() { return }
+        progress.currentFolder = url.path
         guard let contents = try? FileManager.default.contentsOfDirectory(
             at: url,
             includingPropertiesForKeys: keys,
@@ -287,6 +296,8 @@ enum ScanStore {
 
 @MainActor
 final class AppModel: ObservableObject {
+    static let shared = AppModel()
+
     /// Saved scans, newest first.
     @Published var history: [ScanRecord] = []
     /// The scan being shown: a saved record's id, or the live scan's id.
@@ -308,7 +319,15 @@ final class AppModel: ObservableObject {
     /// The running scan, kept separately so you can browse an older scan
     /// while a new one fills in.
     private(set) var liveID: UUID?
-    private var liveTree: ScanTree?
+    private(set) var liveTree: ScanTree?
+    private(set) var liveStarted: Date?
+    private(set) var liveProgress: ScanProgress?
+    /// When `scannedCount` last changed — lets the control side spot a stall.
+    private(set) var lastProgressAt = Date()
+    private var controlServer: ControlServer?
+    /// Keeps App Nap from throttling a scan when the app is in the background
+    /// (e.g. started remotely by the CLI), and the Mac from idle-sleeping.
+    private var scanActivity: NSObjectProtocol?
     private var cancelToken = CancelToken()
     private var refreshTask: Task<Void, Never>?
     private var diskMonitor: Task<Void, Never>?
@@ -333,6 +352,7 @@ final class AppModel: ObservableObject {
         guard !didLaunch else { return }
         didLaunch = true
         startDiskMonitor()
+        startControlServer()
         history = ScanStore.loadIndex()
         if let latest = history.first {
             open(latest.id)
@@ -340,6 +360,21 @@ final class AppModel: ObservableObject {
             startScan()
         }
     }
+
+    /// Let the command-line tool / MCP server (see Control.swift) drive the app.
+    private func startControlServer() {
+        let server = ControlServer { [weak self] data in
+            MainActor.assumeIsolated {
+                let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                let reply = self?.handleControl(request) ?? ["ok": false, "error": "App is shutting down."]
+                return (try? JSONSerialization.data(withJSONObject: reply)) ?? Data("{}".utf8)
+            }
+        }
+        server.start()
+        controlServer = server
+    }
+
+    func stopControlServer() { controlServer?.stop() }
 
     /// Poll the volume's free space continuously so the gauge reflects changes
     /// (downloads, builds, emptying the Trash, …) live.
@@ -468,6 +503,9 @@ final class AppModel: ObservableObject {
         let live = ScanTree(root: rootNode)
         liveTree = live
         liveID = id
+        liveStarted = started
+        scanActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled], reason: "Scanning disk usage")
         isScanning = true
         scannedCount = 0
         selection = []
@@ -488,15 +526,20 @@ final class AppModel: ObservableObject {
             self?.objectWillChange.send()
         }
 
+        let progress = ScanProgress()
+        liveProgress = progress
+        lastProgressAt = started
         Task.detached(priority: .userInitiated) { [weak self] in
-            let progress = ScanProgress()
             Scanner.scanChildren(
                 of: rootNode,
                 at: url,
                 lock: live.lock,
                 progress: progress,
                 onProgress: { count in
-                    Task { @MainActor in self?.scannedCount = count }
+                    Task { @MainActor in
+                        self?.scannedCount = count
+                        self?.lastProgressAt = Date()
+                    }
                 },
                 isCancelled: { token.isCancelled }
             )
@@ -529,6 +572,10 @@ final class AppModel: ObservableObject {
         }
         liveID = nil
         liveTree = nil   // still referenced by `tree` if it's being viewed
+        liveStarted = nil
+        liveProgress = nil
+        if let scanActivity { ProcessInfo.processInfo.endActivity(scanActivity) }
+        scanActivity = nil
         isScanning = false
     }
 
@@ -642,9 +689,34 @@ final class AppModel: ObservableObject {
 
 // MARK: - Views
 
+/// One binary, two faces: with a known command (`status`, `scan`, `mcp`, …)
+/// it runs as a command-line tool; otherwise it's the normal app.
 @main
+enum Entry {
+    @MainActor static func main() {
+        let args = Array(CommandLine.arguments.dropFirst())
+        if let first = args.first, controlCommands.contains(first) {
+            exit(CLI.run(args))
+        }
+        DiskSpaceManagerApp.main()
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    // Also runs when the app is started hidden/in the background by the CLI,
+    // where no window may appear to trigger `onAppear`.
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        AppModel.shared.launch()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        AppModel.shared.stopControlServer()
+    }
+}
+
 struct DiskSpaceManagerApp: App {
-    @StateObject private var model = AppModel()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var model = AppModel.shared
 
     var body: some Scene {
         WindowGroup("Disk Space Manager") {

@@ -46,6 +46,9 @@ On an Intel Mac, build from source instead (see below).
 - **Open in Finder** — the toolbar button (⇧⌘F) opens the folder you're
   viewing; the 🔍 on each row reveals that item; more in the right-click menu.
 - Includes hidden files and dot-directories (where caches usually hide).
+- **Remote / AI control** — the app doubles as a command-line tool and an MCP
+  server, so scripts or an AI assistant can read the latest results or run a
+  new scan (see below).
 
 ## Build & run
 
@@ -62,6 +65,46 @@ Install it like any app:
 ```bash
 cp -r "build/Disk Space Manager.app" /Applications/
 ```
+
+## Command line & AI control
+
+The app binary is also a CLI. Link it somewhere on your `PATH`:
+
+```bash
+ln -s "/Applications/Disk Space Manager.app/Contents/MacOS/DiskSpaceManager" ~/.local/bin/dsm
+```
+
+```bash
+dsm status                      # scan running? latest scan, free disk space
+dsm latest                      # largest items of the latest scan
+dsm latest ~/Library --depth 1  # drill into a subfolder (also --top N, --id ID)
+dsm history                     # saved scans
+dsm scan [PATH] --wait          # run a new scan and print the results
+dsm cancel                      # stop the running scan
+```
+
+Add `--json` to any command for machine-readable output. Reading results
+works even when the app is closed (they come straight from the saved scans).
+`scan` talks to the app over a local socket
+(`~/Library/Application Support/Disk Space Manager/control.sock`, owner-only)
+and starts it in the background if it isn't running — so the scan uses the
+app's own folder permissions and shows up live in its window.
+
+**MCP server** — for Claude Code (or any MCP client):
+
+```bash
+claude mcp add --scope user disk-space -- \
+  "/Applications/Disk Space Manager.app/Contents/MacOS/DiskSpaceManager" mcp
+```
+
+Tools: `disk_status`, `get_scan_results`, `list_scans`, `start_scan`,
+`cancel_scan`.
+
+**For unattended scans, grant Full Disk Access.** Without it, macOS shows a
+privacy prompt when the scan reaches a protected folder (e.g.
+`~/Library/Suggestions`), and the scan waits until someone clicks it. `status`
+flags a scan that has made no progress for 30 s and names the folder it is
+stuck on.
 
 ## First-launch notes
 
