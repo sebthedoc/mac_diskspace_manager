@@ -21,7 +21,7 @@ echo "→ Compiling Swift (optimized)…"
 swiftc -O -parse-as-library \
     -framework SwiftUI -framework AppKit \
     -o "$BIN" \
-    Sources/DiskSpaceManager.swift
+    Sources/DiskSpaceManager.swift Sources/Control.swift
 
 echo "→ Copying app icon…"
 cp Resources/AppIcon.icns "$RES_DIR/AppIcon.icns"
@@ -53,7 +53,8 @@ PLIST
 # certificate keeps them across rebuilds. Override with SIGN_IDENTITY=…
 # (use SIGN_IDENTITY=- to force ad-hoc).
 SIGN_ID="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
-    | awk -F'"' '/Developer ID Application|Apple Development/ {print $2; exit}')}"
+    | grep -v -e REVOKED -e EXPIRED \
+    | awk '/Developer ID Application|Apple Development/ {print $2; exit}')}"
 if [ -n "$SIGN_ID" ] && [ "$SIGN_ID" != "-" ]; then
     echo "→ Code-signing with \"$SIGN_ID\" (folder permissions survive rebuilds)…"
     codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
